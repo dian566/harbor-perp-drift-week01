@@ -198,7 +198,7 @@ class Bot:
                            f"pos=${current_notional:.0f}")
 
             # --- exits first: stop / take-profit / guard flatten ---
-            if qty != 0 and avg_cost > 0:
+            if qty != 0 and avg_cost > 0 and price > 0:
                 move = (price / avg_cost - 1.0) * (1 if qty > 0 else -1)
                 reason = None
                 if move <= -STOP_PCT:
