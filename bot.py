@@ -109,7 +109,7 @@ class Bot:
     def __init__(self) -> None:
         self.key = os.environ["CT_API_KEY"].strip()
         self.commit8 = os.environ["RACE_COMMIT8"].strip().lower()
-        if len(self.commit8) != 8:
+        if len(self.commit8) != 8 or any(c not in "0123456789abcdef" for c in self.commit8):
             raise RuntimeError("RACE_COMMIT8 must be 8 hex chars")
         self.state_path = Path(os.environ.get(
             "STATE_PATH", str(Path(__file__).with_name("harbor-state.json"))))
@@ -132,6 +132,7 @@ class Bot:
 
     def place(self, symbol: str, side: str, notional: float, why: str) -> bool:
         self.state["seq"] += 1
+        self.save_state()  # persist before HTTP: a crash never reuses an id
         cid = f"mf1.{self.commit8}.{self.state['seq']}"
         payload = {"client_order_id": cid, "symbol": symbol,
                    "asset_class": "crypto", "side": side, "type": "market",
@@ -146,6 +147,7 @@ class Bot:
         log(f"ORDER {side} ${notional:.2f} {symbol} id={cid} "
             f"status={order.get('status')} filled_qty={order.get('filled_qty')} ({why})")
         self.state["last_order_at"][symbol] = time.time()
+        self.state["orders_placed"] = int(self.state.get("orders_placed", 0)) + 1
         self.save_state()
         return True
 
@@ -183,17 +185,16 @@ class Bot:
             current_notional = qty * mark if mark else qty * avg_cost
             gross += abs(current_notional)
 
+            closes = []
             try:
                 closes = fetch_candles(coin)
             except Exception as exc:
                 log(f"{coin} candle fetch failed: {exc}")
-                continue
-            if len(closes) < 40:
-                log(f"{coin} only {len(closes)} candles, holding")
-                continue
-            price = closes[-1]
-            strength = trend_strength(closes)
-            summary.append(f"{coin} px={price:.2f} str={strength:+.2f} "
+            # Exits run on the venue mark even when candles are down.
+            price = mark or (closes[-1] if closes else 0)
+            strength = trend_strength(closes) if len(closes) >= 40 else None
+            summary.append(f"{coin} px={price:.2f} "
+                           f"str={strength if strength is None else round(strength, 2)} "
                            f"pos=${current_notional:.0f}")
 
             # --- exits first: stop / take-profit / guard flatten ---
@@ -213,7 +214,7 @@ class Bot:
                         self.save_state()
                     continue
 
-            if guard:
+            if guard or strength is None:
                 continue
             if now < float(self.state["cooldown_until"].get(symbol, 0)):
                 continue
@@ -221,12 +222,21 @@ class Bot:
             # --- target from trend strength ---
             frac = TARGET_MIN + (TARGET_MAX - TARGET_MIN) * abs(strength)
             target = math.copysign(frac * equity, strength) if strength else 0.0
+            # Hysteresis: a weak opposite signal flattens, it does not flip.
+            if current_notional and target and (target > 0) != (current_notional > 0) \
+                    and abs(strength) < 0.15:
+                target = 0.0
             # respect gross cap across symbols (approximate, sequential)
             others = gross - abs(current_notional)
             if abs(target) + others > GROSS_CAP * equity:
                 target = math.copysign(max(0.0, GROSS_CAP * equity - others), target)
             delta = target - current_notional
-            if abs(delta) < REBALANCE_BAND * equity:
+            # Fills pacing: late in the race with few orders placed, use a
+            # tighter band so the >=10 fills gate is never in doubt.
+            placed = int(self.state.get("orders_placed", 0))
+            late = today >= "2026-12-30"
+            band = 0.004 if (late and placed < 12) else REBALANCE_BAND
+            if abs(delta) < band * equity:
                 continue
             flip = current_notional != 0 and (delta > 0) != (current_notional > 0) \
                 and abs(target) > 0 and (target > 0) != (current_notional > 0)
