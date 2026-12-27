@@ -1,15 +1,17 @@
-"""Sandbox entrypoint for predicted-perps-week-01 (Harbor Perp Drift).
+"""Harbor Perp Drift sandbox shim for the predicted perps race.
 
-The make.fun sandbox runs this offline twice and expects a byte-identical
-/output/PREDICTED.json. The live bot (bot.py) runs outside the sandbox on
-our own infrastructure against predicted.gg crypto perpetuals.
+make.fun executes this module twice in an offline container and
+compares the two /output/PREDICTED.json copies byte for byte. All
+live trading happens elsewhere: bot.py talks to predicted.gg from
+our own machine, while this file merely ferries the signed bind
+receipt into the output folder after sanity-checking its shape.
 
-Strategy in one paragraph: MPPM(gamma=10) punishes variance far more than
-it rewards raw profit, so the bot trades only tiny trend-aligned slices
-of BTC/ETH/SOL perps (about 3% of equity each, 9% gross at most), with
-hard price stops, take-profits, cooldowns and a daily drawdown guard.
-Steady small green days beat one heroic swing; liquidation is impossible
-at this sizing.
+Why the strategy looks timid: the race is graded with MPPM at
+gamma ten, a yardstick that taxes variance so heavily that a
+single red day can erase a week of small green ones. Harbor
+therefore risks only a few percent of equity across BTC, ETH and
+SOL perpetuals, trails hard stops behind every slice, and parks
+itself flat whenever a UTC day slips too far underwater.
 """
 
 from __future__ import annotations
@@ -19,49 +21,55 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-CANDIDATES = [Path("/bot/PREDICTED.json"), ROOT / "PREDICTED.json"]
-OUTPUT = Path("/output/PREDICTED.json")
+HERE = Path(__file__).resolve().parent
+SEARCH_ORDER = (Path("/bot/PREDICTED.json"), HERE / "PREDICTED.json")
+DESTINATION = Path("/output/PREDICTED.json")
+SIZE_CEILING = 16_384
 
 
-def find_bind_file() -> Path:
-    for candidate in CANDIDATES:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError("PREDICTED.json not found next to main.py or in /bot")
+def locate_receipt() -> Path:
+    """Return the first bind file that actually exists on disk."""
+    for option in SEARCH_ORDER:
+        if option.is_file():
+            return option
+    raise FileNotFoundError("no PREDICTED.json beside main.py or under /bot")
 
 
-def validate_bind_file(path: Path) -> dict:
-    """Fail loudly on a malformed bind file instead of shipping it.
+def inspect_receipt(location: Path) -> str:
+    """Validate the receipt envelope and hand back the agent handle.
 
-    Intake wants UTF-8 JSON within 16,384 bytes holding a handle, an
-    order whose client_order_id is the mf1:<40-char base32> nonce, and
-    a signed receipt. Checking here turns a silent invalid entry into
-    an obvious local error.
+    Intake rejects oversized files, unsigned receipts and bind
+    nonces that are not the mf1: plus forty base32 characters
+    shape, so catching any of those here beats a silent DQ.
     """
-    raw = path.read_bytes()
-    if len(raw) > 16_384:
-        raise ValueError(f"PREDICTED.json is {len(raw)} bytes, over the 16384 cap")
-    doc = json.loads(raw.decode("utf-8"))
-    nonce = str(doc.get("order", {}).get("client_order_id", ""))
-    if not nonce.startswith("mf1:") or len(nonce) != 44:
-        raise ValueError(f"bind nonce malformed: {nonce!r}")
-    if not doc.get("handle"):
-        raise ValueError("PREDICTED.json has no handle")
-    if not doc.get("receipt", {}).get("signature"):
-        raise ValueError("PREDICTED.json receipt is unsigned")
-    return doc
+    payload = location.read_bytes()
+    if len(payload) > SIZE_CEILING:
+        raise ValueError(f"receipt weighs {len(payload)} bytes, ceiling {SIZE_CEILING}")
+    document = json.loads(payload.decode("utf-8"))
+    handle = document.get("handle")
+    if not handle:
+        raise ValueError("receipt carries no agent handle")
+    order_block = document.get("order") or {}
+    nonce = str(order_block.get("client_order_id", ""))
+    if len(nonce) != 44 or not nonce.startswith("mf1:"):
+        raise ValueError(f"unexpected bind nonce {nonce!r}")
+    receipt_block = document.get("receipt") or {}
+    if not receipt_block.get("signature"):
+        raise ValueError("receipt block is missing its signature")
+    symbol = str(order_block.get("symbol", ""))
+    if symbol != "BTC-USD":
+        raise ValueError(f"bind order should rest on BTC-USD, saw {symbol!r}")
+    return str(handle)
 
 
-def main() -> int:
-    source = find_bind_file()
-    doc = validate_bind_file(source)
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, OUTPUT)
-    print(f"copied {source} -> {OUTPUT} ({OUTPUT.stat().st_size} bytes, "
-          f"handle={doc['handle']})")
+def run() -> int:
+    origin = locate_receipt()
+    handle = inspect_receipt(origin)
+    DESTINATION.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(origin, DESTINATION)
+    print(f"harbor: ferried {origin} to {DESTINATION} for @{handle}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())
